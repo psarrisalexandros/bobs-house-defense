@@ -81,6 +81,11 @@
 
   /* ---------------- purchases ---------------- */
   var PROD = CFG.products || {}, KEYS = Object.keys(PROD), store = null, storeReady = false, pending = {};
+  /* the last crate payments already delivered, kept on the device */
+  var CRATE_KEY = 'bob-crate-tx';
+  var crateList = function () { try { return JSON.parse(localStorage.getItem(CRATE_KEY)) || []; } catch (e) { return []; } };
+  var crateSeen = function (id) { return crateList().indexOf(id) >= 0; };
+  var crateMark = function (id) { try { localStorage.setItem(CRATE_KEY, JSON.stringify(crateList().concat([id]).slice(-50))); } catch (e) {} };
   var keyOf = function (id) { for (var i = 0; i < KEYS.length; i++) if (PROD[KEYS[i]].id === id) return KEYS[i]; return null; };
   var reportOwned = function () {
     if (!store || !window.BobGame) return;
@@ -98,8 +103,20 @@
       .approved(function (t) { t.verify(); })
       .verified(function (r) { r.finish(); })
       .finished(function (t) {
-        /* a finished transaction is the store's confirmation: only now does the game hand anything over */
-        (t.products || []).forEach(function (p) { var k = keyOf(p.id), cb = k && pending[k]; if (cb) { delete pending[k]; cb(true); } });
+        /* a finished transaction is the store's confirmation: only now does the game hand anything over.
+           A crate can also finish with no order open in this session: the app was closed during the payment,
+           or a pending payment went through later. The player has paid, so the crate is delivered then. */
+        var tid = t.transactionId || '';
+        (t.products || []).forEach(function (p) {
+          var k = keyOf(p.id), cb = k && pending[k];
+          if (!k) return;
+          if (cb) delete pending[k];
+          if (PROD[k].consumable) {
+            if (tid && crateSeen(tid)) { if (cb) cb(null); return; }   /* never deliver the same payment twice */
+            if (tid) crateMark(tid);
+            if (cb) cb(true); else if (window.BobGame && window.BobGame.crate) window.BobGame.crate(k);
+          } else if (cb) cb(true);
+        });
         reportOwned();
       })
       .receiptUpdated(reportOwned);

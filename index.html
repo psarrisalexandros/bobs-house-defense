@@ -3220,7 +3220,9 @@ idbOpen(()=>{
 });
 cloudGet(SKEY,adopt);cloudGet(KEY+'-own',adoptOwn);
 /* the store version reports what the store says is owned: granted here, whatever the device storage says */
-window.BobGame={owned(keys){let ch=false;for(const k of keys)if(!OWN[k]){OWN[k]=true;ch=true;}if(ch){saveOwn();syncToggles();}}};
+window.BobGame={owned(keys){let ch=false;for(const k of keys)if(!OWN[k]){OWN[k]=true;ch=true;}if(ch){saveOwn();syncToggles();}},
+  /* a crate paid for while no order was open here (the app was closed during the payment, or the payment cleared later) */
+  crate(k){const amt=(k==='crate2'?10:3)*incomeOf(G.wave);M.bank+=amt;save();renderSides();if(G.state!=='wave')renderDesk();say((k==='crate2'?'Your big supply crate':'Your supply crate')+' has arrived: +'+amt+' coins.');}};
 if(window.BobStore&&window.BobStore.start)window.BobStore.start();
 if(!OWN.tut&&SLOT==='main'&&M.wave===1&&!Object.keys(M.T).length)tutorial(0);   /* first run only */
 else if(!OWN.hand){   /* players who were here before the update are told once what is new */
