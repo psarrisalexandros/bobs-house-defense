@@ -47,7 +47,18 @@ public class BobCloudPlugin: CAPPlugin, CAPBridgedPlugin {
     private let kv = NSUbiquitousKeyValueStore.default
 
     override public func load() {
+        NotificationCenter.default.addObserver(self, selector: #selector(cloudChanged(_:)),
+            name: NSUbiquitousKeyValueStore.didChangeExternallyNotification, object: kv)
         kv.synchronize()
+    }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    @objc private func cloudChanged(_ notification: Notification) {
+        let keys = notification.userInfo?[NSUbiquitousKeyValueStoreChangedKeysKey] as? [String] ?? []
+        for key in keys where key.hasPrefix("bobs-house-defense-") {
+            notifyListeners("cloudChanged", data: ["key": key, "value": kv.string(forKey: key) ?? ""], retainUntilConsumed: true)
+        }
     }
 
     @objc func put(_ call: CAPPluginCall) {
