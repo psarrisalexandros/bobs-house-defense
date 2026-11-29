@@ -760,11 +760,53 @@ const ICON={
 let STORE_OK=true;
 function lsGet(k){try{return localStorage.getItem(k);}catch(e){STORE_OK=false;return null;}}
 function lsSet(k,v){try{localStorage.setItem(k,v);return true;}catch(e){STORE_OK=false;return false;}}
-function parseSave(txt){try{const o=JSON.parse(txt||'null');return o&&typeof o==='object'&&o.T&&typeof o.T==='object'&&typeof o.wave==='number'&&o.wave>=1?o:null;}catch(e){return null;}}
+const SAVE_VERSION=1;
+function freshCampaign(settings={}){
+  return {saveVersion:SAVE_VERSION,payments:[],T:{},W:{},bank:0,best:0,wave:1,house:null,fence:null,log:[],god:false,
+    diff:settings.diff||0,auto:!!settings.auto,autoSkill:!!settings.autoSkill};
+}
+/* Accept legacy saves too, but never use untrusted values as upgrade/table indexes. */
+function parseSave(txt){try{
+  const o=JSON.parse(txt||'null'),obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
+  const num=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=Number.MAX_SAFE_INTEGER;
+  const integer=v=>num(v)&&Number.isInteger(v);
+  if(!obj(o)||!obj(o.T)||!integer(o.wave)||o.wave<1||!Number.isFinite(Math.pow(1.06,o.wave)*1e12))return null;
+  if(o.saveVersion!==undefined&&o.saveVersion!==SAVE_VERSION)return null;
+  const out=freshCampaign();out.wave=o.wave;
+  for(const [id,level] of Object.entries(o.T)){
+    const node=NODES.find(n=>n.id===id);
+    if(!node||!integer(level)||level>node.max)return null;
+    out.T[id]=level;
+  }
+  for(const key of ['bank','best','fw','fn','ts','score'])if(o[key]!==undefined){
+    if(!(key==='bank'||key==='score'?num(o[key]):integer(o[key])))return null;
+    out[key]=o[key];
+  }
+  if(o.diff!==undefined){if(!integer(o.diff)||o.diff>=BAL.lv.length)return null;out.diff=o.diff;}
+  for(const key of ['house','fence'])if(o[key]!=null){if(!num(o[key]))return null;out[key]=o[key];}
+  for(const key of ['god','auto','autoSkill','endless'])if(o[key]!==undefined){if(typeof o[key]!=='boolean')return null;out[key]=o[key];}
+  if(o.log!==undefined){if(!Array.isArray(o.log)||!o.log.every(x=>typeof x==='string'))return null;out.log=o.log.slice();}
+  const used=new Set(),slots=2*(1+(out.T.floors||0))-1;
+  if(o.W!==undefined){
+    if(!obj(o.W))return null;
+    for(const [id,slot] of Object.entries(o.W)){
+      if(!WIN.includes(id)||!integer(slot)||slot>=slots||used.has(slot)||!out.T[id])return null;
+      used.add(slot);out.W[id]=slot;
+    }
+  }
+  /* Older backups may predate explicit window positions. Assign their helpers safely. */
+  for(const id of WIN)if(out.T[id]&&out.W[id]===undefined){
+    let slot=0;while(used.has(slot))slot++;
+    if(slot>=slots)return null;out.W[id]=slot;used.add(slot);
+  }
+  if(o.payments!==undefined){if(!Array.isArray(o.payments)||!o.payments.every(x=>typeof x==='string'&&x.length>0&&x.length<1024))return null;out.payments=[...new Set(o.payments)];}
+  return out;
+}catch(e){return null;}}
 const SLOT=lsGet(KEY+'-slot')==='sand'?'sand':'main',SKEY=KEY+(SLOT==='sand'?'-sand':'');
-let M={T:{},bank:0,best:0,wave:1,house:null,fence:null,log:[],god:false,auto:false,autoSkill:false};
+let M=freshCampaign();
 {const s=parseSave(lsGet(SKEY))||parseSave(lsGet(SKEY+'-bak'));if(s)M=Object.assign(M,s);}   /* a damaged save falls back to the copy before it */
 M.god=SLOT==='sand';
+const RESTORE={pending:!!window.BobCloud,blocked:!!window.BobCloud,base:M.ts||0,changed:false,candidate:null,run:0};
 let OWN={};try{OWN=JSON.parse(lsGet(KEY+'-own')||'{}')||{};}catch(e){OWN={};}
 function has(k){return !!(OWN.all||OWN[k]||(k==='x2'&&OWN.x3));}
 function noAds(){return has('noads');}
@@ -773,22 +815,27 @@ function idbOpen(cb){try{const r=indexedDB.open('bobs-house-defense',1);r.onupgr
 function idbPut(k,v){try{if(IDB)IDB.transaction('kv','readwrite').objectStore('kv').put(v,k);}catch(e){}}
 function idbGet(k,cb){try{if(!IDB)return cb(null);const r=IDB.transaction('kv').objectStore('kv').get(k);r.onsuccess=()=>cb(r.result||null);r.onerror=()=>cb(null);}catch(e){cb(null);}}
 /* the store versions inject window.BobCloud = {put(key,text), get(key,callback)}: a copy tied to the player's Apple or Google account, which is what survives a reinstall */
-function cloudPut(k,v){try{if(window.BobCloud)window.BobCloud.put(k,v);}catch(e){}}
-function cloudGet(k,cb){try{if(window.BobCloud)window.BobCloud.get(k,cb);}catch(e){}}
+function cloudPut(k,v){
+  if(RESTORE.blocked)return;
+  try{if(window.BobCloud)Promise.resolve(window.BobCloud.put(k,v)).catch(()=>{});}catch(e){}
+}
+function cloudGet(k,cb){try{if(window.BobCloud)window.BobCloud.get(k,cb);else cb(null);}catch(e){cb(null,e);}}
 function saveOwn(){const t=JSON.stringify(OWN);lsSet(KEY+'-own',t);idbPut(KEY+'-own',t);cloudPut(KEY+'-own',t);}
 let FROZEN=false;                                 /* set just before a reload that must not overwrite what was written */
 function save(){
-  if(G.sim||FROZEN)return;M.house=G.house;M.fence=G.fence;M.ts=Date.now();
+  if(G.sim||FROZEN)return;RESTORE.changed=true;M.house=G.house;M.fence=G.fence;M.ts=Math.max(Date.now(),(M.ts||0)+1);
   const txt=JSON.stringify(M),old=lsGet(SKEY);
   if(old&&old!==txt&&parseSave(old))lsSet(SKEY+'-bak',old);
   lsSet(SKEY,txt);idbPut(SKEY,txt);cloudPut(SKEY,txt);
 }
 
 /* ---------- campaign state ---------- */
-const G={state:'menu',speed:1,sim:false,time:0,zombies:[],bullets:[],parts:[],texts:[],bombs:[],throws:[],mines:[],dogs:[],zaps:[],clouds:[],coinsFx:[],shake:0,
-  wave:M.wave||1,runCoins:0,coinFrac:0,kick:0,banner:0,toastT:0,tab:{L:'guns',R:'size'},
+function freshRuntime(wave){return {state:'menu',speed:1,sim:false,time:0,zombies:[],bullets:[],parts:[],texts:[],bombs:[],throws:[],mines:[],dogs:[],zaps:[],clouds:[],coinsFx:[],shake:0,
+  wave,runCoins:0,coinFrac:0,kick:0,banner:0,toastT:0,tab:{L:'guns',R:'size'},
   ang:{bob:.15,tom:.1,mg:.1,sg:.1,rpg:.1,flak:-.8},dome:0,car:null,heli:null,missile:null,drones:[],lobs:[],rockets:[],bursts:[],bees:[],bought:{},bridge:0,hippoT:0,hippoA:0,nuke:0,stun:0,bass:0,scream:null,nbeam:null,ufo:null,mariaSwing:0,autoWait:0,unl:{},was:{},
-  cd:{air:0,mud:0,holy:0,beam:0},mud:0,holy:0,strike:null,beam:null,drops:[],fires:[],fence:0,dark:0,graves:[],mut:{},pad:0,padR:0,aim:null,focus:null,crate:null,crateT:-1,rush:0};
+  cd:{air:0,mud:0,holy:0,beam:0},mud:0,holy:0,strike:null,beam:null,drops:[],fires:[],fence:0,dark:0,graves:[],mut:{},pad:0,padR:0,aim:null,focus:null,crate:null,crateT:-1,rush:0};}
+let G=freshRuntime(M.wave);
+function worldRight(){return W+G.padR;}
 function tl(id){return M.T[id]||0;}
 function D(){return BAL.lv[M.diff||0];}
 function power(){return tl('ross')>=2&&!(G.dark>0&&G.state==='wave');}   /* the Electrician can cut it */
@@ -828,6 +875,7 @@ G.house=M.house==null?houseMax():Math.min(M.house,houseMax());
 G.fence=M.fence==null?fenceMax():Math.min(M.fence,fenceMax());
 
 function startWave(w,fresh){
+  if(!G.sim&&!progressReady())return;
   if(fresh){G.house=houseMax();G.fence=fenceMax();}
   Object.assign(G,{state:'wave',wave:w,zombies:[],bullets:[],parts:[],texts:[],bombs:[],throws:[],mines:[],dogs:[],zaps:[],clouds:[],coinsFx:[],drones:[],runCoins:0,doubled:false,
     fireT:.5,molT:3,tomT:1,johnT:2,johnN:0,flakT:.5,mgT:0,sgT:.6,rpgT:1.2,flaskT:2,sprayT:5,gasT:7,zapT:1,droneT:.5,mortT:3,nadeT:2,archT:1,
@@ -980,7 +1028,7 @@ function tapWave(x,y,R){
   if(c&&Math.hypot(c.x-x,c.y-12-y)<R+24){openCrate();return true;}
   let best=null,bs=1e9;
   for(const z of G.zombies){
-    if(z.dead||z.x>W+10)continue;
+    if(z.dead||z.x-z.r>worldRight())continue;
     const b=zbox(z),d=Math.hypot(Math.max(0,Math.abs(x-b.x)-z.r),Math.max(0,Math.abs(y-b.y)-z.h*.5));
     if(d>R)continue;
     const sc=d*1000+Math.hypot(x-b.x,y-b.y);if(sc<bs){bs=sc;best=z;}
@@ -1040,7 +1088,7 @@ function splash(x,wet){
   if(G.sim)return;sfx('splash');
   for(let i=0;i<12;i++)G.parts.push({x:x+(Math.random()-.5)*14,y:GROUND+8,vx:(Math.random()-.5)*190,vy:-130-Math.random()*190,t:.55,c:wet?(i%3?'#bfe9ff':'#3d7edb'):(i%2?'#8b6a4a':'#6b4a2e'),s:3+Math.random()*3});
 }
-function lob(from,x1,dur,kind){G.throws.push({x0:from.x,y0:from.y,x1:Math.max(FENCE_X+40,Math.min(W-20,x1)),t:0,dur,kind});}
+function lob(from,x1,dur,kind){G.throws.push({x0:from.x,y0:from.y,x1:Math.max(FENCE_X+40,Math.min(worldRight()-20,x1)),t:0,dur,kind});}
 /* what happens when a thrown thing lands: 0-3 furniture, 4 piano, 10 acid, 11 freezing spray, 12 gas, 20 mortar shell */
 function land(t,alive){
   const ground=alive.filter(z=>!z.fly),k=t.kind,x=t.x1;
@@ -1195,7 +1243,7 @@ function update(dt){
   }
   G.mines=G.mines.filter(m=>!m.gone);
   const alive=G.zombies.filter(z=>!z.dead).sort((a,b)=>a.x-b.x);
-  const seen=alive.filter(z=>z.x<W-10),grounded=seen.filter(z=>!z.fly);
+  const seen=alive.filter(z=>z.x-z.r<=worldRight()),grounded=seen.filter(z=>!z.fly);
   if(seen.length){
     /* a zombie the player tapped is everyone's target for a few seconds */
     const fz=G.focus&&seen.indexOf(G.focus.z)>=0?G.focus.z:null,fzg=fz&&!fz.fly?fz:null;
@@ -1516,7 +1564,7 @@ function say(s){
 function shut(){return PHONE&&G.state==='wave';}
 function note(s){if(PHONE)(G.news=G.news||[]).push(s);else say(s);}
 function buyNode(id){
-  const n=NODES.find(x=>x.id===id);if(!n||shut())return;
+  const n=NODES.find(x=>x.id===id);if(!n||shut()||!progressReady())return;
   const nx=nextOf(n);if(nx.maxed||nx.missing.length||M.bank<nx.cost||!slotFree(n.tree))return;
   const before=houseMax(),fb=fenceMax();
   if(nx.l===0&&WIN.indexOf(id)>=0){M.W=M.W||{};const used=WIN.filter(p=>tl(p)).map(p=>M.W[p]);let sl=0;while(used.indexOf(sl)>=0)sl++;M.W[id]=sl;}   /* the next free window */
@@ -1624,9 +1672,11 @@ desk.addEventListener('click',e=>{
   else if(a==='asknew'){G.askNew=true;G.autoWait=0;renderDesk();}
   else if(a==='newno'){G.askNew=false;renderDesk();}
   else if(a==='newyes'){
-    M.T={};M.W={};M.bank=0;M.best=0;M.log=[];M.wave=1;G.bought={};
-    Object.assign(G,{askNew:false,news:[],unl:{},was:{},wave:1,state:'menu',autoWait:0,runCoins:0,zombies:[],dogs:[],drones:[]});
-    G.house=houseMax();G.fence=fenceMax();save();renderSides();renderDesk();
+    if(!progressReady())return;
+    const speed=G.speed,sim=G.sim,pad=G.pad,padR=G.padR;
+    const payments=M.payments;M=freshCampaign(M);M.payments=payments;M.god=SLOT==='sand';
+    G=freshRuntime(1);Object.assign(G,{speed,sim,pad,padR,news:[],askNew:false});
+    G.house=houseMax();G.fence=fenceMax();save();syncToggles();renderSides();renderDesk();
   }
   else if(a==='continue'){G.autoWait=0;begin(()=>startWave(G.wave));}
   else if(a==='hold'){G.autoWait=0;renderDesk();}
@@ -1731,8 +1781,9 @@ function openSettings(){
     openModal('<h2>Leave this wave?</h2><p>You keep your coins and upgrades. Wave '+G.wave+' starts again from the beginning when you come back.</p><div class="row"><button class="go" id="lvY" type="button">Main menu</button><button class="go quiet" id="lvN" type="button">Back</button></div>');
     $('lvY').onclick=toMenu;$('lvN').onclick=openSettings;
   };
+  if(RESTORE.candidate){$('setMsg').textContent='Account progress is waiting. Return to the main menu, then press Continue to choose.';}
   $('setX').onclick=closeModal;$('setHow').onclick=()=>tutorial(0);$('setBk').onclick=openBackup;$('setAds').onclick=()=>askConsent(openSettings);
-  $('setRes').onclick=()=>{if(window.BobStore){$('setMsg').textContent='Asking the store\u2026';cloudGet(KEY+'-own',adoptOwn);window.BobStore.restore(t=>{const m=$('setMsg');if(m)m.textContent=t;});return;}const got=adoptOwn(lsGet(KEY+'-own'));cloudGet(KEY+'-own',adoptOwn);$('setMsg').textContent=window.BobCloud||got?'Purchases restored.':'Nothing new to restore. In the store version this asks the App Store or Google Play.';};
+  $('setRes').onclick=()=>{checkCloud();if(window.BobStore){$('setMsg').textContent='Asking the store\u2026';cloudGet(KEY+'-own',adoptOwn);window.BobStore.restore(t=>{const m=$('setMsg');if(m)m.textContent=t;});return;}const got=adoptOwn(lsGet(KEY+'-own'));cloudGet(KEY+'-own',adoptOwn);$('setMsg').textContent=window.BobCloud||got?'Purchases restored.':'Nothing new to restore. In the store version this asks the App Store or Google Play.';};
   modal.querySelectorAll('[data-set]').forEach(b=>b.onclick=()=>{const k=b.dataset.set;OWN[k]=OWN[k]===false;saveOwn();
     if(k==='snd'&&AU.ctx){if(OWN.snd===false)AU.ctx.suspend();else AU.ctx.resume();}
     openSettings();});
@@ -1772,7 +1823,8 @@ function incomeOf(w){const n=Math.min(BAL.nMax,Math.round(BAL.n0+Math.min(w,BAL.
 /* the store versions show the store's own price, in the player's currency */
 function eur(id,n){return window.BobStore?window.BobStore.price(id,n+' \u20ac'):n+' \u20ac';}
 function buy(price,nm,grant,back,id){
-  if(window.BobStore){window.BobStore.buy(id,ok=>{if(ok)grant();else if(ok===false)say('The purchase did not go through. Nothing was charged.');if(back)back();});return;}
+  if(!progressReady())return;
+  if(window.BobStore){window.BobStore.buy(id,ok=>{if(ok===true)grant();else if(ok==='pending')say('A previous purchase is still being checked. Use Settings > Restore purchases before trying again.');else if(ok===false)say('The purchase could not be completed. If payment is pending, it will be checked again when the store reconnects.');if(back)back();});return;}
   openModal('<h2>'+esc(nm)+' · '+price+' €</h2><p><strong>Test build:</strong> nothing is charged here. In the store version this opens the App Store or Google Play payment.</p><div class="row"><button class="go" id="buyYes" type="button">Unlock for testing</button><button class="go quiet" id="buyNo" type="button">Cancel</button></div>');
   $('buyYes').onclick=()=>{grant();closeModal();if(back)back();};$('buyNo').onclick=()=>{closeModal();if(back)back();};
 }
@@ -1782,9 +1834,9 @@ function openShop(back){
   const c1=3*incomeOf(G.wave),c2=10*incomeOf(G.wave);
   openModal('<div class="row"><h2>Shop</h2><button class="go quiet" id="shopX" type="button">Close</button></div><div class="shoplist">'+
     SHOP.map(i=>'<div class="sitem'+(has(i[0])?' owned':'')+'"><div><b>'+i[1]+'</b><span>'+i[2]+'</span></div><button class="go'+(has(i[0])?' quiet':'')+'" type="button" data-buy="'+i[0]+'"'+(has(i[0])?' disabled':'')+'>'+(has(i[0])?'Owned':eur(i[0],i[3]))+'</button></div>').join('')+
-    '<div class="sitem"><div><b>Supply crate</b><span>'+c1+' coins: about three waves of income</span></div><button class="go" type="button" data-crate="1">'+eur('crate1',1)+'</button></div>'+
-    '<div class="sitem"><div><b>Big supply crate</b><span>'+c2+' coins: about ten waves of income</span></div><button class="go" type="button" data-crate="2">'+eur('crate2',3)+'</button></div></div>'+
-    (window.BobStore?'':'<p class="fine">Test build: purchases are free here and nothing is charged.</p>'));
+    '<div class="sitem"><div><b>Supply crate</b><span>'+c1+' coins: about three waves of income</span></div><button class="go" type="button" data-crate="1"'+(window.BobStore&&M.god?' disabled':'')+'>'+eur('crate1',1)+'</button></div>'+
+    '<div class="sitem"><div><b>Big supply crate</b><span>'+c2+' coins: about ten waves of income</span></div><button class="go" type="button" data-crate="2"'+(window.BobStore&&M.god?' disabled':'')+'>'+eur('crate2',3)+'</button></div></div>'+
+    (window.BobStore?(M.god?'<p class="fine">Return to your main game to buy or receive coin crates.</p>':''):'<p class="fine">Test build: purchases are free here and nothing is charged.</p>'));
   $('shopX').onclick=back||closeModal;const again=()=>openShop(back);
   modal.querySelectorAll('[data-buy]').forEach(b=>b.onclick=()=>{const i=SHOP.find(x=>x[0]===b.dataset.buy);buy(i[3],i[1],()=>own(i[0]),again,i[0]);});
   modal.querySelectorAll('[data-crate]').forEach(b=>b.onclick=()=>{const big=b.dataset.crate==='2',amt=big?c2:c1;buy(big?3:1,big?'Big supply crate':'Supply crate',()=>{M.bank+=amt;save();renderSides();},again,big?'crate2':'crate1');});
@@ -1792,7 +1844,7 @@ function openShop(back){
 function openBackup(){
   save();let code='';try{code='BOB1.'+btoa(unescape(encodeURIComponent(JSON.stringify(M))));}catch(e){}
   openModal('<div class="row"><h2>Save and backup</h2><button class="go quiet" id="bkX" type="button">Close</button></div>'+
-    '<p>'+(STORE_OK?'Your game is saved on this device after every wave and every purchase. A second copy is kept in case the first is damaged.'+(window.BobCloud?' A third copy is kept with your account, so it comes back after a reinstall.':' Deleting the app or clearing the browser removes it, so keep a backup code.'):'<strong>This browser is not saving your progress.</strong> Copy the code below to keep it.')+'</p>'+
+    '<p>'+(STORE_OK?'Your game is saved on this device after every wave and every purchase. A second copy is kept in case the first is damaged.'+(window.BobCloud?' '+esc(window.BobCloud.description||'Account backup depends on your device settings and connection. Keep a backup code as well.'):' Deleting the app or clearing the browser removes it, so keep a backup code.'):'<strong>This browser is not saving your progress.</strong> Copy the code below to keep it.')+'</p>'+
     '<p>To keep your game safe, or to move it to another device, copy this code and paste it there.</p>'+
     '<textarea id="bkCode" readonly rows="3" aria-label="Your backup code">'+code+'</textarea><div class="row"><button class="go" id="bkCopy" type="button">Copy code</button><span id="bkOk" class="fine"></span></div>'+
     '<textarea id="bkIn" rows="3" aria-label="Paste a backup code" placeholder="Paste a backup code here"></textarea><div class="row"><button class="go alt" id="bkLoad" type="button">Restore from code</button><span id="bkMsg" class="fine"></span></div>');
@@ -1801,11 +1853,16 @@ function openBackup(){
     try{if(navigator.clipboard)navigator.clipboard.writeText(code).then(()=>{$('bkOk')&&($('bkOk').textContent='Copied.');},()=>{});}catch(e){}
     $('bkOk').textContent=ok?'Copied.':'Select the code and copy it.';};
   $('bkLoad').onclick=()=>{
+    if(!progressReady())return;
     let o=null;try{const t=$('bkIn').value.trim();if(t.indexOf('BOB1.')===0)o=parseSave(decodeURIComponent(escape(atob(t.slice(5)))));}catch(e){}
     if(!o){$('bkMsg').textContent='That code is not valid.';return;}
-    o.ts=Date.now();const txt=JSON.stringify(o);
+    o.payments=[...new Set([...M.payments,...o.payments])];o.god=SLOT==='sand';o.ts=Date.now();const txt=JSON.stringify(o);
+    const previous=lsGet(SKEY);
+    if(parseSave(previous)&&!lsSet(SKEY+'-bak',previous)){
+      $('bkMsg').textContent='Could not keep a backup of your current game. Restore cancelled.';return;
+    }
     if(lsSet(SKEY,txt)){idbPut(SKEY,txt);cloudPut(SKEY,txt);FROZEN=true;location.reload();}
-    else{M=Object.assign({T:{},bank:0,best:0,wave:1,house:null,fence:null,log:[],god:false,auto:false,autoSkill:false},o);M.god=SLOT==='sand';Object.assign(G,{wave:M.wave||1,state:'menu',zombies:[],autoWait:0});G.house=M.house==null?houseMax():Math.min(M.house,houseMax());G.fence=M.fence==null?fenceMax():Math.min(M.fence,fenceMax());closeModal();syncToggles();renderSides();renderDesk();}
+    else{M=o;M.god=SLOT==='sand';Object.assign(G,{wave:M.wave||1,state:'menu',zombies:[],autoWait:0});G.house=M.house==null?houseMax():Math.min(M.house,houseMax());G.fence=M.fence==null?fenceMax():Math.min(M.fence,fenceMax());closeModal();syncToggles();renderSides();renderDesk();}
   };
 }
 /* speed: x1 is free, x2 for 15 minutes after an ad or for good, x3 from the shop */
@@ -3211,18 +3268,85 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)saveIdle();
 /* take over a copy from elsewhere if it is newer than what this device has, but never in the middle of a game */
 function adopt(txt){const o=parseSave(txt);
   if(!o||(o.ts||0)<=(M.ts||0)||G.state!=='menu')return false;
-  M=Object.assign(M,o);M.god=SLOT==='sand';Object.assign(G,{wave:M.wave||1});G.house=M.house==null?houseMax():Math.min(M.house,houseMax());G.fence=M.fence==null?fenceMax():Math.min(M.fence,fenceMax());
+  const previous=lsGet(SKEY);if(parseSave(previous)&&!lsSet(SKEY+'-bak',previous))return false;
+  if(!lsSet(SKEY,JSON.stringify(o)))return false;
+  M=o;M.god=SLOT==='sand';Object.assign(G,{wave:M.wave||1});G.house=M.house==null?houseMax():Math.min(M.house,houseMax());G.fence=M.fence==null?fenceMax():Math.min(M.fence,fenceMax());
   lsSet(SKEY,JSON.stringify(M));syncToggles();renderSides();renderDesk();return true;}
 function adoptOwn(txt){try{const o=JSON.parse(txt||'null');let ch=false;if(o)for(const k in o)if(o[k]&&!OWN[k]){OWN[k]=o[k];ch=true;}if(ch){lsSet(KEY+'-own',JSON.stringify(OWN));syncToggles();}return ch;}catch(e){return false;}}
 idbOpen(()=>{
-  idbGet(SKEY,txt=>{if(!adopt(txt)&&M.ts)idbPut(SKEY,JSON.stringify(M));});
+  idbGet(SKEY,txt=>{receiveCloud(txt);});
   idbGet(KEY+'-own',txt=>{if(!adoptOwn(txt))idbPut(KEY+'-own',JSON.stringify(OWN));});
 });
-cloudGet(SKEY,adopt);cloudGet(KEY+'-own',adoptOwn);
+/* Preserve an incoming branch before asking the player which progress to continue. */
+function receiveCloud(txt){
+  const o=parseSave(txt);if(!o){if(txt){lsSet(SKEY+'-unreadable-cloud',txt);RESTORE.readError=true;RESTORE.blocked=true;say('The account copy could not be read. Local play is available; account uploads are paused.');}return;}
+  if((o.ts||0)<=RESTORE.base)return;
+  const missingPayments=M.payments.some(tx=>!o.payments.includes(tx));
+  if(!RESTORE.changed&&!missingPayments&&G.state==='menu'&&!RESTORE.candidate){
+    if(adopt(txt)){RESTORE.base=M.ts||0;return;}
+  }
+  if(JSON.stringify(o)===JSON.stringify(M))return;
+  const incoming=JSON.stringify(o);RESTORE.candidate=o;
+  if(!lsSet(SKEY+'-incoming',incoming)){RESTORE.blocked=true;say('Could not keep the account save. Please free some device storage.');return;}
+  RESTORE.candidate=o;RESTORE.blocked=true;
+  say('Account progress is available. Return to the main menu to choose which game to keep.');
+}
+function restoreChoice(){
+  const o=RESTORE.candidate;
+  if(!o)return;
+  if(G.state!=='menu'){say('Return to the main menu to choose saved progress.');return;}
+  openModal('<h2>Choose your saved game</h2><p>This device: wave '+M.wave+', '+M.bank+' coins. Account copy: wave '+o.wave+', '+o.bank+' coins. The selected game replaces your active progress; coins are not combined. Both copies will be kept on this device before switching.</p><div class="row"><button class="go" id="cloudUse">Use account copy</button><button class="go quiet" id="cloudKeep">Keep this device</button></div>');
+  const choose=remote=>{
+    const local=JSON.stringify(M),incoming=JSON.stringify(o);
+    if(!lsSet(SKEY+'-conflict-local',local)||!lsSet(SKEY+'-conflict-cloud',incoming)){say('Could not preserve both saves. Please free some device storage.');return;}
+    const next=remote?o:M;next.payments=[...new Set([...M.payments,...o.payments])];next.ts=Math.max(Date.now(),(M.ts||0)+1,(o.ts||0)+1);
+    if(!lsSet(SKEY,JSON.stringify(next)))return;
+    M=next;M.god=SLOT==='sand';G=freshRuntime(M.wave);G.house=M.house==null?houseMax():Math.min(M.house,houseMax());G.fence=M.fence==null?fenceMax():Math.min(M.fence,fenceMax());
+    lsSet(SKEY+'-incoming','null');RESTORE.candidate=null;RESTORE.blocked=false;RESTORE.base=M.ts;RESTORE.changed=false;
+    closeModal();idbPut(SKEY,JSON.stringify(M));cloudPut(SKEY,JSON.stringify(M));syncToggles();renderSides();renderDesk();
+    if(window.BobStore&&window.BobStore.retryDeliveries)window.BobStore.retryDeliveries();
+  };
+  $('cloudUse').onclick=()=>choose(true);$('cloudKeep').onclick=()=>choose(false);
+}
+function progressReady(){
+  if(RESTORE.candidate){restoreChoice();return false;}
+  if(!RESTORE.pending)return true;
+  openModal('<h2>Checking saved progress</h2><p>Waiting for your account copy. You can continue on this device; account uploads will stay paused until the saved games have been compared.</p><div class="row"><button class="go" id="cloudWait">Wait</button><button class="go quiet" id="cloudLocal">Continue on this device</button></div>');
+  $('cloudWait').onclick=closeModal;
+  $('cloudLocal').onclick=()=>{RESTORE.pending=false;RESTORE.changed=true;closeModal();};
+  return false;
+}
+function checkCloud(){
+  if(!window.BobCloud)return;
+  const run=++RESTORE.run;RESTORE.pending=true;RESTORE.blocked=true;RESTORE.readError=false;
+  let left=2,failed=false;
+  const done=err=>{failed=failed||!!err;if(--left)return;RESTORE.pending=false;RESTORE.blocked=failed||!!RESTORE.candidate||!!RESTORE.readError;
+    if(!RESTORE.blocked&&RESTORE.changed){cloudPut(SKEY,JSON.stringify(M));}
+    if(window.BobStore&&window.BobStore.retryDeliveries)window.BobStore.retryDeliveries();};
+  cloudGet(SKEY,(txt,err)=>{if(run!==RESTORE.run)return;receiveCloud(txt);done(err);});
+  cloudGet(KEY+'-own',(txt,err)=>{if(run!==RESTORE.run)return;adoptOwn(txt);done(err);});
+  setTimeout(()=>{if(run===RESTORE.run&&left){RESTORE.pending=false;RESTORE.blocked=true;say('Account backup is unavailable. Your game stays on this device; account uploads are paused.');}},8000);
+}
+const waiting=parseSave(lsGet(SKEY+'-incoming'));
+if(waiting){RESTORE.candidate=waiting;RESTORE.blocked=true;}
+checkCloud();
+if(window.BobCloud&&window.BobCloud.subscribe)window.BobCloud.subscribe((key,txt)=>{if(key===SKEY)receiveCloud(txt);}).catch(()=>{});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!RESTORE.candidate)checkCloud();});
+
 /* the store version reports what the store says is owned: granted here, whatever the device storage says */
 window.BobGame={owned(keys){let ch=false;for(const k of keys)if(!OWN[k]){OWN[k]=true;ch=true;}if(ch){saveOwn();syncToggles();}},
-  /* a crate paid for while no order was open here (the app was closed during the payment, or the payment cleared later) */
-  crate(k){const amt=(k==='crate2'?10:3)*incomeOf(G.wave);M.bank+=amt;save();renderSides();if(G.state!=='wave')renderDesk();say((k==='crate2'?'Your big supply crate':'Your supply crate')+' has arrived: +'+amt+' coins.');}};
+  quoteCrate(k){return !M.god&&!RESTORE.pending&&!RESTORE.blocked&&!RESTORE.candidate&&(k==='crate1'||k==='crate2')?(k==='crate2'?10:3)*incomeOf(G.wave):null;},
+  deliverCrate(k,tx,quoted,quantity=1){
+    if(M.god||RESTORE.pending||RESTORE.blocked||FROZEN||!tx||!['crate1','crate2'].includes(k))return false;
+    if(M.payments.includes(tx))return true;
+    const unit=quoted===undefined?(k==='crate2'?10:3)*incomeOf(G.wave):quoted,amount=unit*quantity;
+    if(!Number.isSafeInteger(amount)||amount<=0||!Number.isSafeInteger(M.bank+amount))return false;
+    const next={...M,bank:M.bank+amount,payments:[...M.payments,tx],house:G.house,fence:G.fence,ts:Math.max(Date.now(),(M.ts||0)+1)};
+    const text=JSON.stringify(next);
+    if(!lsSet(SKEY,text))return false; // coins and delivery marker commit in one atomic localStorage write
+    M=next;RESTORE.changed=true;idbPut(SKEY,text);cloudPut(SKEY,text);
+    renderSides();if(G.state!=='wave')renderDesk();say('Your supply crate has arrived: +'+amount+' coins.');return true;
+  }};
 if(window.BobStore&&window.BobStore.start)window.BobStore.start();
 if(!OWN.tut&&SLOT==='main'&&M.wave===1&&!Object.keys(M.T).length)tutorial(0);   /* first run only */
 else if(!OWN.hand){   /* players who were here before the update are told once what is new */
