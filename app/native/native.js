@@ -81,11 +81,36 @@
 
   /* ---------------- purchases ---------------- */
   var PROD = CFG.products || {}, KEYS = Object.keys(PROD), store = null, storeReady = false, pending = {};
-  /* the last crate payments already delivered, kept on the device */
-  var CRATE_KEY = 'bob-crate-tx';
-  var crateList = function () { try { return JSON.parse(localStorage.getItem(CRATE_KEY)) || []; } catch (e) { return []; } };
-  var crateSeen = function (id) { return crateList().indexOf(id) >= 0; };
-  var crateMark = function (id) { try { localStorage.setItem(CRATE_KEY, JSON.stringify(crateList().concat([id]).slice(-50))); } catch (e) {} };
+  /* Keep legacy delivery markers for upgrades from older versions. New deliveries live with the save. */
+  var crateSeen = function (id) {
+    var list = JSON.parse(localStorage.getItem('bob-crate-tx') || '[]');
+    if (!Array.isArray(list)) throw new Error('Invalid delivery history');
+    return list.indexOf(id) >= 0;
+  };
+  var INTENTS = 'bob-crate-orders-v1', deliveries = new Map(), finishing = new Set(), retryTimer = null;
+  function intents() { var o = JSON.parse(localStorage.getItem(INTENTS) || '{}'); if (!o || Array.isArray(o) || typeof o !== 'object') throw new Error('Invalid orders'); return o; }
+  function settle(t) {
+    var C = window.CdvPurchase;
+    if (t.state !== C.TransactionState.APPROVED || t.isPending || finishing.has(t)) return;
+    try {
+      var products = t.products || [];
+      if (!products.length) return;
+      for (var p of products) {
+        var k = keyOf(p.id); if (!k) return;
+        if (!PROD[k].consumable) continue;
+        if (!t.transactionId || !window.BobGame) return;
+        var quantity = t.quantity === undefined ? 1 : t.quantity;
+        if (!Number.isSafeInteger(quantity) || quantity < 1) return;
+        var quote = intents()[k];
+        if (!crateSeen(t.transactionId) && !window.BobGame.deliverCrate(k, PLATFORM + ':' + t.transactionId + ':' + p.id, quote && quote.amount, quantity)) return;
+      }
+      /* Game.save and its delivery IDs are durable before consume/acknowledge. */
+      finishing.add(t);
+      Promise.resolve(t.finish()).catch(function () { scheduleRetry(); }).finally(function () { finishing.delete(t); });
+    } catch (e) { finishing.delete(t); /* Storage unavailable: leave payment unfinished and try again. */ }
+  }
+  function retryDeliveries() { deliveries.forEach(settle); if (deliveries.size) scheduleRetry(); }
+  function scheduleRetry() { if (!retryTimer) retryTimer = setTimeout(function () { retryTimer = null; retryDeliveries(); }, 5000); }
   var keyOf = function (id) { for (var i = 0; i < KEYS.length; i++) if (PROD[KEYS[i]].id === id) return KEYS[i]; return null; };
   var reportOwned = function () {
     if (!store || !window.BobGame) return;
@@ -101,20 +126,22 @@
     }));
     store.when()
       .approved(function (t) { t.verify(); })
-      .verified(function (r) { r.finish(); })
+      .verified(function (r) {
+        ((r.sourceReceipt && r.sourceReceipt.transactions) || []).forEach(function (t) {
+          if (t.state !== C.TransactionState.APPROVED || t.isPending) return;
+          deliveries.set(t, t); settle(t);
+        });
+        if (deliveries.size) scheduleRetry();
+      })
       .finished(function (t) {
-        /* a finished transaction is the store's confirmation: only now does the game hand anything over.
-           A crate can also finish with no order open in this session: the app was closed during the payment,
-           or a pending payment went through later. The player has paid, so the crate is delivered then. */
-        var tid = t.transactionId || '';
+        deliveries.delete(t); finishing.delete(t);
         (t.products || []).forEach(function (p) {
           var k = keyOf(p.id), cb = k && pending[k];
           if (!k) return;
           if (cb) delete pending[k];
           if (PROD[k].consumable) {
-            if (tid && crateSeen(tid)) { if (cb) cb(null); return; }   /* never deliver the same payment twice */
-            if (tid) crateMark(tid);
-            if (cb) cb(true); else if (window.BobGame && window.BobGame.crate) window.BobGame.crate(k);
+            try { var orders = intents(); delete orders[k]; localStorage.setItem(INTENTS, JSON.stringify(orders)); } catch (e) {}
+            if (cb) cb('delivered'); // the game already committed coins; never call its grant callback again
           } else if (cb) cb(true);
         });
         reportOwned();
@@ -123,6 +150,7 @@
     store.initialize([platform]).then(function () { storeReady = true; reportOwned(); }, function () {});
   };
   window.BobStore = {
+    retryDeliveries: retryDeliveries,
     start: function () { if (window.CdvPurchase) startStore(); else document.addEventListener('deviceready', startStore, false); },
     /* the store's own price in the player's currency; the round euro figure until the store has answered */
     price: function (key, fallback) {
@@ -133,17 +161,42 @@
       done = once(done);
       var C = window.CdvPurchase, p = store && PROD[key] && store.get(PROD[key].id), offer = p && p.getOffer();
       if (!storeReady || !offer) { done(false); return; }
+      if (pending[key]) { done(null); return; }
+      if (PROD[key].consumable) {
+        try {
+          var orders = intents();
+          if (orders[key]) { done('pending'); return; }
+          var amount = window.BobGame && window.BobGame.quoteCrate(key);
+          if (!amount) { done(false); return; }
+          orders[key] = { amount: amount }; localStorage.setItem(INTENTS, JSON.stringify(orders));
+        } catch (e) { done(false); return; }
+      }
       pending[key] = done;
       store.order(offer).then(function (err) {
         if (!err) return;                               /* no error: the answer arrives through finished() above */
         delete pending[key];
-        done(err.code === C.ErrorCode.PAYMENT_CANCELLED ? null : false);
+        if (err.code === C.ErrorCode.PAYMENT_CANCELLED) {
+          try { var orders = intents(); delete orders[key]; localStorage.setItem(INTENTS, JSON.stringify(orders)); } catch (e) {}
+          done(null);
+        } else done(false);
       }, function () { delete pending[key]; done(false); });
     },
     restore: function (tell) {
       if (!store) { tell('The store is not available right now.'); return; }
       store.restorePurchases().then(function (err) {
-        reportOwned();
+        reportOwned(); retryDeliveries();
+        // A successful explicit restore can release an interrupted order with no unfinished store transaction.
+        if (!err && Array.isArray(store.localTransactions)) try {
+          var orders = intents();
+          Object.keys(orders).forEach(function (k) {
+            if (!PROD[k] || pending[k]) return;
+            var active = store.localTransactions.some(function (t) {
+              return ['initiated', 'pending', 'approved'].indexOf(t.state) >= 0 && (t.products || []).some(function (p) { return p.id === PROD[k].id; });
+            });
+            if (!active) delete orders[k];
+          });
+          localStorage.setItem(INTENTS, JSON.stringify(orders));
+        } catch (e) {}
         var n = KEYS.filter(function (k) { return !PROD[k].consumable && store.owned(PROD[k].id); }).length;
         tell(err ? 'The store could not be reached. Try again later.' : n ? 'Purchases restored.' : 'No earlier purchases were found for this account.');
       }, function () { tell('The store could not be reached. Try again later.'); });
@@ -154,8 +207,10 @@
   var Cloud = plug('BobCloud');
   if (Cloud) {
     window.BobCloud = {
-      put: function (key, text) { Cloud.put({ key: key, value: text }).catch(function () {}); },
-      get: function (key, cb) { Cloud.get({ key: key }).then(function (r) { if (r && r.value) cb(r.value); }, function () {}); }
+      description: PLATFORM === 'android' ? 'Android backs up this device periodically when account backup is enabled. A successful local save does not confirm an online backup.' : 'iCloud sync depends on your account and connection. Keep a backup code as well.',
+      put: function (key, text) { return Cloud.put({ key: key, value: text }); },
+      get: function (key, cb) { Cloud.get({ key: key }).then(function (r) { cb((r && r.value) || null); }, function (e) { cb(null, e); }); },
+      subscribe: function (cb) { return Cloud.addListener('cloudChanged', function (r) { cb(r.key, r.value || null); }); }
     };
   }
 
