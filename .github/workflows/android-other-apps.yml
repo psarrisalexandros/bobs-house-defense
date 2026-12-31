@@ -1,0 +1,70 @@
+# Builds Bob's other Android apps and signs them with this repository's upload key, as a bundle for the Play Console.
+# The code comes from the app's own public repository, at one exact commit. The key is only read after the build is
+# finished, by the step that signs. Nothing is sent to Google. Nothing in this game changes.
+# Run it by hand: GitHub > Actions > "Other Android apps, signed bundle" > Run workflow, then take the bundle from Artifacts.
+name: Other Android apps, signed bundle
+on:
+  workflow_dispatch:
+    inputs:
+      app: { description: 'Which app', required: true, type: choice, options: [quiz] }
+      commit: { description: 'Exact commit of the app (40 characters)', required: true }
+      version: { description: 'Version shown in the store', required: true, default: '1.0.0' }
+permissions:
+  contents: read
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMMIT: ${{ inputs.commit }}
+      VERSION: ${{ inputs.version }}
+      VERSION_CODE: ${{ github.run_number }}
+    steps:
+      - name: Check the inputs
+        id: app
+        env: { APP: "${{ inputs.app }}" }
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Give the full 40-character commit."; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || { echo "::error::The version must look like 1.0.0"; exit 1; }
+          # repository, folder with package.json and android/, command that copies the pages into the phone project
+          case "$APP" in
+            quiz) R=bobs-quiz-gang; D=src; S=sync:android ;;
+            *) echo "::error::Unknown app"; exit 1 ;;
+          esac
+          { echo "repo=$R"; echo "dir=$D"; echo "sync=$S"; } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with: { repository: "psarrisalexandros/${{ steps.app.outputs.repo }}", ref: "${{ inputs.commit }}", path: src, persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - name: Build the bundle
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: |
+          npm ci && npm run "${{ steps.app.outputs.sync }}"
+          cd android
+          sed -i -E "s/versionName \"[^\"]*\"/versionName \"$VERSION\"/; s/versionCode [0-9]+/versionCode $VERSION_CODE/" app/build.gradle
+          grep -E "applicationId|versionName|versionCode" app/build.gradle
+          chmod +x gradlew
+          ./gradlew --no-daemon bundleRelease > build.log 2>&1 || { grep -E "error:|FAILED|What went wrong" -A3 build.log | head -40; tail -60 build.log; exit 1; }
+          cp app/build/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/app.aab"
+      - name: Sign it
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          [ -n "$KEYSTORE_B64" ] || { echo "::error::The upload key is missing."; exit 1; }
+          umask 077; K="$RUNNER_TEMP/upload.jks"; trap 'rm -f "$K"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$K"
+          AAB="$RUNNER_TEMP/app.aab"
+          jarsigner -sigalg SHA256withRSA -digestalg SHA-256 -keystore "$K" -storepass:env STORE_PASSWORD -keypass:env KEY_PASSWORD "$AAB" "$KEY_ALIAS" > sign.log 2>&1 || { tail -5 sign.log; exit 1; }
+          jarsigner -verify "$AAB" | tee verify.log; grep -q "jar verified" verify.log
+          echo "::notice::Signed bundle, version $VERSION, version code $VERSION_CODE, $(du -h "$AAB" | cut -f1). Upload key SHA-256: $(keytool -list -v -keystore "$K" -storepass:env STORE_PASSWORD -alias "$KEY_ALIAS" 2>/dev/null | grep 'SHA256:' | head -1 | sed 's/.*SHA256: //')"
+          mkdir out && cp "$AAB" "out/${{ steps.app.outputs.repo }}-$VERSION-$VERSION_CODE.aab"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.app.outputs.repo }}-${{ inputs.version }}-${{ github.run_number }}-aab
+          path: out/*.aab
+          retention-days: 30
