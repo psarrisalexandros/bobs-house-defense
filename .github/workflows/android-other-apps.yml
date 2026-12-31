@@ -6,7 +6,7 @@ name: Other Android apps, signed bundle
 on:
   workflow_dispatch:
     inputs:
-      app: { description: 'Which app', required: true, type: choice, options: [quiz] }
+      app: { description: 'Which app', required: true, type: choice, options: [quiz, airforce] }
       commit: { description: 'Exact commit of the app (40 characters)', required: true }
       version: { description: 'Version shown in the store', required: true, default: '1.0.0' }
 permissions:
@@ -29,6 +29,7 @@ jobs:
           # repository, folder with package.json and android/, command that copies the pages into the phone project
           case "$APP" in
             quiz) R=bobs-quiz-gang; D=src; S=sync:android ;;
+            airforce) R=bobs-air-force; D=src/app; S=sync:android ;;
             *) echo "::error::Unknown app"; exit 1 ;;
           esac
           { echo "repo=$R"; echo "dir=$D"; echo "sync=$S"; } >> "$GITHUB_OUTPUT"
