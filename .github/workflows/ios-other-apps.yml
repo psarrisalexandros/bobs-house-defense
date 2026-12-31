@@ -6,7 +6,7 @@ name: Other iOS apps to TestFlight
 on:
   workflow_dispatch:
     inputs:
-      app: { description: 'Which app', required: true, type: choice, options: [quiz, coloring] }
+      app: { description: 'Which app', required: true, type: choice, options: [quiz, coloring, airforce] }
       commit: { description: 'Exact commit of the app (40 characters)', required: true }
       step:
         description: 'prepare: App ID and profile only. sign: also build and sign. upload: also send to TestFlight'
@@ -20,9 +20,9 @@ permissions:
   contents: read
 concurrency: ios-other-apps-${{ inputs.app }}
 env:
-  REPO: ${{ inputs.app == 'quiz' && 'bobs-quiz-gang' || 'bobs-coloring-book' }}
-  BUNDLE_ID: ${{ inputs.app == 'quiz' && 'com.bobsquizgang.game' || 'com.bobscoloringbook.app' }}
-  APP_ID_NAME: ${{ inputs.app == 'quiz' && 'Bobs Quiz Gang' || 'Bobs Coloring Book' }}
+  REPO: ${{ inputs.app == 'quiz' && 'bobs-quiz-gang' || inputs.app == 'airforce' && 'bobs-air-force' || 'bobs-coloring-book' }}
+  BUNDLE_ID: ${{ inputs.app == 'quiz' && 'com.bobsquizgang.game' || inputs.app == 'airforce' && 'com.bobsairforce.game' || 'com.bobscoloringbook.app' }}
+  APP_ID_NAME: ${{ inputs.app == 'quiz' && 'Bobs Quiz Gang' || inputs.app == 'airforce' && 'Bobs Air Force' || 'Bobs Coloring Book' }}
   IAP: 'yes'
   DIR: ${{ inputs.app == 'quiz' && 'src' || 'src/app' }}
   SYNC: ${{ inputs.app == 'quiz' && 'sync:ios' || 'sync' }}
