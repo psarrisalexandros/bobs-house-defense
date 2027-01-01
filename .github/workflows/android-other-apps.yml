@@ -1,14 +1,19 @@
 # Builds Bob's other Android apps and signs them with this repository's upload key, as a bundle for the Play Console.
 # The code comes from the app's own public repository, at one exact commit. The key is only read after the build is
-# finished, by the step that signs. Nothing is sent to Google. Nothing in this game changes.
+# finished, by the step that signs. Nothing in this game changes.
+# With send = closed-test, a second job sends the bundle to that app's closed test in Google Play. It never touches production.
+# That job has no stored key: Google trusts this repository's main branch (repository variables PLAY_WIF_PROVIDER and
+# PLAY_SERVICE_ACCOUNT), and the service account may only release to testing tracks.
+# Release notes: optional file docs/play-release-notes.json in the app's repository, [{"language":"el-GR","text":"..."}].
 # Run it by hand: GitHub > Actions > "Other Android apps, signed bundle" > Run workflow, then take the bundle from Artifacts.
 name: Other Android apps, signed bundle
 on:
   workflow_dispatch:
     inputs:
-      app: { description: 'Which app', required: true, type: choice, options: [quiz, airforce] }
+      app: { description: 'Which app', required: true, type: choice, options: [quiz, airforce, coloring] }
       commit: { description: 'Exact commit of the app (40 characters)', required: true }
       version: { description: 'Version shown in the store', required: true, default: '1.0.0' }
+      send: { description: 'bundle-only: nothing goes to Google. check: also test the connection. closed-test: release to the testers', required: true, type: choice, default: bundle-only, options: [bundle-only, check, closed-test] }
 permissions:
   contents: read
 jobs:
@@ -30,6 +35,7 @@ jobs:
           case "$APP" in
             quiz) R=bobs-quiz-gang; D=src; S=sync:android ;;
             airforce) R=bobs-air-force; D=src/app; S=sync:android ;;
+            coloring) R=bobs-coloring-book; D=src/app; S=sync:android ;;
             *) echo "::error::Unknown app"; exit 1 ;;
           esac
           { echo "repo=$R"; echo "dir=$D"; echo "sync=$S"; } >> "$GITHUB_OUTPUT"
@@ -47,8 +53,10 @@ jobs:
           sed -i -E "s/versionName \"[^\"]*\"/versionName \"$VERSION\"/; s/versionCode [0-9]+/versionCode $VERSION_CODE/" app/build.gradle
           grep -E "applicationId|versionName|versionCode" app/build.gradle
           chmod +x gradlew
+          export BOB_VERSION_CODE="$VERSION_CODE"  # the colouring book reads its version code from here
           ./gradlew --no-daemon bundleRelease > build.log 2>&1 || { grep -E "error:|FAILED|What went wrong" -A3 build.log | head -40; tail -60 build.log; exit 1; }
           cp app/build/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/app.aab"
+          mkdir "$GITHUB_WORKSPACE/out"; N="$GITHUB_WORKSPACE/src/docs/play-release-notes.json"; [ ! -f "$N" ] || cp "$N" "$GITHUB_WORKSPACE/out/"
       - name: Sign it
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -63,9 +71,44 @@ jobs:
           jarsigner -sigalg SHA256withRSA -digestalg SHA-256 -keystore "$K" -storepass:env STORE_PASSWORD -keypass:env KEY_PASSWORD "$AAB" "$KEY_ALIAS" > sign.log 2>&1 || { tail -5 sign.log; exit 1; }
           jarsigner -verify "$AAB" | tee verify.log; grep -q "jar verified" verify.log
           echo "::notice::Signed bundle, version $VERSION, version code $VERSION_CODE, $(du -h "$AAB" | cut -f1). Upload key SHA-256: $(keytool -list -v -keystore "$K" -storepass:env STORE_PASSWORD -alias "$KEY_ALIAS" 2>/dev/null | grep 'SHA256:' | head -1 | sed 's/.*SHA256: //')"
-          mkdir out && cp "$AAB" "out/${{ steps.app.outputs.repo }}-$VERSION-$VERSION_CODE.aab"
+          cp "$AAB" "out/${{ steps.app.outputs.repo }}-$VERSION-$VERSION_CODE.aab"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.app.outputs.repo }}-${{ inputs.version }}-${{ github.run_number }}-aab
-          path: out/*.aab
+          path: out/*
           retention-days: 30
+  play:
+    if: inputs.send != 'bundle-only' && github.ref == 'refs/heads/main'
+    needs: bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency: play-${{ inputs.app }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: .github, persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { path: in, merge-multiple: true }
+      - name: Short-lived pass from Google
+        id: google
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.PLAY_WIF_PROVIDER }}
+          service_account: ${{ vars.PLAY_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_lifetime: 900s
+          access_token_scopes: https://www.googleapis.com/auth/androidpublisher
+          create_credentials_file: false
+      - name: Google Play
+        env:
+          PLAY_TOKEN: ${{ steps.google.outputs.access_token }}
+          PACKAGE: ${{ inputs.app == 'quiz' && 'com.bobsquizgang.game' || inputs.app == 'airforce' && 'com.bobsairforce.game' || 'com.bobscoloringbook.app' }}
+          MODE: ${{ inputs.send == 'closed-test' && 'send' || 'check' }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          export AAB=$(ls in/*.aab); [ ! -f in/play-release-notes.json ] || export NOTES=in/play-release-notes.json
+          node .github/scripts/play-closed-test.mjs
