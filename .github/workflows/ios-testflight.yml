@@ -22,7 +22,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
     steps:
-      - name: Use the newest finished Xcode of this Mac (from April 2027 uploads need the iOS 27 SDK: runner xcode-27)
+      - name: Use the newest finished Xcode of this Mac (from April 2027 uploads need the iOS 27 SDK, so choose runner xcode-27)
         run: |
           X=$(for a in /Applications/Xcode_2[6-9]*.app; do [ -L "$a" ] || echo "${a%.app}"; done | grep -viE 'beta|candidate' | sort -V | tail -1).app; sudo xcode-select -s "$X"; xcodebuild -version
       - uses: actions/checkout@v4
