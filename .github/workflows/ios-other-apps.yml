@@ -15,7 +15,7 @@ on:
         type: choice
         options: [prepare, sign, upload]
       version: { description: 'Version shown in the store', required: true, default: '1.0' }
-      runner: { description: 'GitHub Mac to build on', required: true, default: macos-15-intel, type: choice, options: [macos-15-intel, macos-15, macos-26] }
+      runner: { description: 'GitHub Mac to build on', required: true, default: macos-15-intel, type: choice, options: [macos-15-intel, macos-15, macos-26, xcode-27] }
 permissions:
   contents: read
 concurrency: ios-other-apps-${{ inputs.app }}
@@ -48,7 +48,8 @@ jobs:
       - name: Build the app's pages and copy them into the phone project
         if: inputs.step != 'prepare'
         run: |
-          X=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1); sudo xcode-select -s "$X"; xcodebuild -version
+          # the newest finished Xcode of this Mac; betas and release candidates are left out
+          X=$(for a in /Applications/Xcode_2[6-9]*.app; do [ -L "$a" ] || echo "${a%.app}"; done | grep -viE 'beta|candidate' | sort -V | tail -1).app; sudo xcode-select -s "$X"; xcodebuild -version
           cd "$DIR" && npm ci && npm run "$SYNC"
       - name: Read the Apple key and the certificate
         env:

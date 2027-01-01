@@ -5,9 +5,11 @@ on:
     branches: [ios-app, main]
     paths: ['app/**', 'index.html', '.github/workflows/ios-check.yml']
   workflow_dispatch:
+    inputs:
+      runner: { description: 'GitHub Mac to build on', default: macos-26, type: choice, options: [macos-26, xcode-27] }
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
